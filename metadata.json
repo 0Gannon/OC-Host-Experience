@@ -1,0 +1,6 @@
+{
+  "name": "OCMD Host & Guest Experience Guide",
+  "description": "Curated Ocean City, MD host & guest companion platform featuring direct booking, keyless check-in, maintenance work orders, verified reviews, interactive AI concierge, and an extensive local guide.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

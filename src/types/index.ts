@@ -153,6 +153,10 @@ export interface BookingReservation {
   paymentStatus: 'paid_in_full' | 'deposit_paid';
   createdAt: string;
   specialRequests?: string;
+  googleCalendarEventId?: string;
+  googleCalendarEventLink?: string;
+  googleCalendarId?: string;
+  googleCalendarSyncedAt?: string;
 }
 
 export interface LocalEvent {

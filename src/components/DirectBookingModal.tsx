@@ -1,10 +1,23 @@
 import React, { useState } from 'react';
-import { Property, BookingReservation, PackageDeal, DateFlexibility } from '../types';
+import { Property, BookingReservation, DateFlexibility } from '../types';
 import { PACKAGE_DEALS } from '../data/packagesData';
-import { 
-  Calendar, Users, DollarSign, Check, X, ShieldCheck, Sparkles, Key, 
-  MapPin, Gift, Clock, Tag, Utensils, Heart, ChevronDown, ChevronUp 
+import {
+  Calendar,
+  Check,
+  X,
+  ShieldCheck,
+  Sparkles,
+  Key,
+  MapPin,
+  Gift,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  AlertCircle,
 } from 'lucide-react';
+import { useGoogleCalendar } from './GoogleCalendarProvider';
+import { GoogleSignInButton } from './GoogleSignInButton';
+import { CalendarConfirmModal } from './CalendarConfirmModal';
 
 interface DirectBookingModalProps {
   properties: Property[];
@@ -12,6 +25,7 @@ interface DirectBookingModalProps {
   initialPackageId?: string | null;
   onClose: () => void;
   onBookingConfirmed: (reservation: BookingReservation) => void;
+  onReservationUpdated?: (reservation: BookingReservation) => void;
 }
 
 export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
@@ -20,10 +34,24 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
   initialPackageId = 'stay-and-dine',
   onClose,
   onBookingConfirmed,
+  onReservationUpdated,
 }) => {
+  const {
+    user,
+    isConnected,
+    isLoggingIn,
+    authError,
+    calendars,
+    selectedCalendarId,
+    selectedCalendarSummary,
+    setSelectedCalendarId,
+    signIn,
+    sendBookingToCalendar,
+  } = useGoogleCalendar();
+
   const [propId, setPropId] = useState(selectedProperty.id);
-  const [guestName, setGuestName] = useState('');
-  const [guestEmail, setGuestEmail] = useState('');
+  const [guestName, setGuestName] = useState(user?.displayName || '');
+  const [guestEmail, setGuestEmail] = useState(user?.email || '');
   const [guestPhone, setGuestPhone] = useState('');
   const [checkIn, setCheckIn] = useState('2026-07-16');
   const [checkOut, setCheckOut] = useState('2026-07-20');
@@ -32,7 +60,13 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
   const [selectedPackageId, setSelectedPackageId] = useState<string | null>(initialPackageId);
   const [expandedPackageId, setExpandedPackageId] = useState<string | null>(initialPackageId);
   const [specialRequests, setSpecialRequests] = useState('');
+  const [syncToCalendar, setSyncToCalendar] = useState(true);
+
   const [confirmedReservation, setConfirmedReservation] = useState<BookingReservation | null>(null);
+  const [pendingReservationForCalendar, setPendingReservationForCalendar] =
+    useState<BookingReservation | null>(null);
+  const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
+  const [calendarSyncError, setCalendarSyncError] = useState<string | null>(null);
 
   const currentProperty = properties.find((p) => p.id === propId) || selectedProperty;
   const chosenPackage = PACKAGE_DEALS.find((pkg) => pkg.id === selectedPackageId);
@@ -53,25 +87,22 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
   // 10% extended stay direct discount for 7+ nights
   let weeklyDiscount = 0;
   if (flexibility === 'full_week_discount' || nights >= 7) {
-    weeklyDiscount = Math.round(subtotal * 0.10);
+    weeklyDiscount = Math.round(subtotal * 0.1);
     subtotal -= weeklyDiscount;
   }
 
   const cleaningFee = 160;
   const packagePrice = chosenPackage ? chosenPackage.price : 0;
-  const tax = Math.round((subtotal + cleaningFee) * 0.105); // 10.5% MD + Worcester County lodging tax
+  const tax = Math.round((subtotal + cleaningFee) * 0.105);
   const totalPrice = subtotal + cleaningFee + tax + packagePrice;
-  // Estimated 14% platform service fee guest saves by booking direct + package value savings
-  const savingsVsAirbnb = Math.round(subtotal * 0.142) + (chosenPackage ? chosenPackage.savingsEstimate : 0) + weeklyDiscount;
+  const savingsVsAirbnb =
+    Math.round(subtotal * 0.142) +
+    (chosenPackage ? chosenPackage.savingsEstimate : 0) +
+    weeklyDiscount;
 
-  const handleBookingSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!guestName.trim() || !guestEmail.trim() || !guestPhone.trim()) return;
-
-    // Generate random 4-digit door code for their stay
+  const buildReservationDraft = (): BookingReservation => {
     const generatedCode = `${Math.floor(1000 + Math.random() * 9000)}#`;
-
-    const reservation: BookingReservation = {
+    return {
       id: `OC-DIR-${Math.floor(10000 + Math.random() * 90000)}`,
       propertyId: currentProperty.id,
       propertyName: currentProperty.name,
@@ -98,9 +129,75 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
       createdAt: new Date().toISOString(),
       specialRequests: specialRequests.trim() || undefined,
     };
+  };
+
+  const handleBookingSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!guestName.trim() || !guestEmail.trim() || !guestPhone.trim()) return;
+
+    const reservation = buildReservationDraft();
+    setCalendarSyncError(null);
+
+    if (isConnected && syncToCalendar) {
+      // Explicit user confirmation required before creating Google Calendar event
+      setPendingReservationForCalendar(reservation);
+      return;
+    }
 
     setConfirmedReservation(reservation);
     onBookingConfirmed(reservation);
+  };
+
+  const handleConfirmSendToCalendar = async () => {
+    const targetRes = pendingReservationForCalendar;
+    if (!targetRes) return;
+
+    const isPostConfirmSync = Boolean(confirmedReservation && confirmedReservation.id === targetRes.id);
+
+    setIsSyncingCalendar(true);
+    setCalendarSyncError(null);
+    try {
+      const created = await sendBookingToCalendar(targetRes, currentProperty, selectedCalendarId);
+      const syncedReservation: BookingReservation = {
+        ...targetRes,
+        googleCalendarEventId: created.eventId,
+        googleCalendarEventLink: created.htmlLink,
+        googleCalendarId: created.calendarId,
+        googleCalendarSyncedAt: new Date().toISOString(),
+      };
+      setPendingReservationForCalendar(null);
+      setConfirmedReservation(syncedReservation);
+
+      if (isPostConfirmSync) {
+        onReservationUpdated?.(syncedReservation);
+      } else {
+        onBookingConfirmed(syncedReservation);
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to send event to Google Calendar.';
+      setCalendarSyncError(msg);
+      setPendingReservationForCalendar(null);
+
+      // Preserve the guest's confirmed direct booking even if calendar sync fails
+      if (!isPostConfirmSync) {
+        setConfirmedReservation(targetRes);
+        onBookingConfirmed(targetRes);
+      }
+    } finally {
+      setIsSyncingCalendar(false);
+    }
+  };
+
+  const handleCancelCalendarConfirm = () => {
+    setPendingReservationForCalendar(null);
+  };
+
+  const handleSignInAndAutoFill = async () => {
+    const ok = await signIn();
+    if (ok) {
+      setCalendarSyncError(null);
+    }
   };
 
   return (
@@ -108,7 +205,7 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
       <div className="bg-white rounded-3xl max-w-2xl w-full p-6 sm:p-7 shadow-2xl relative border border-slate-200 max-h-[94vh] overflow-y-auto">
         <button
           onClick={onClose}
-          className="absolute top-5 right-5 p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition"
+          className="absolute top-5 right-5 p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
           aria-label="Close modal"
         >
           <X className="w-5 h-5" />
@@ -125,7 +222,7 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
                 Reserve Directly with Your Host
               </h3>
               <p className="text-xs text-slate-500">
-                Guaranteed lowest rates, $0 OTA service commissions, exclusive custom packages, and priority check-in.
+                Guaranteed lowest rates, $0 OTA service commissions, exclusive custom packages, and Google Calendar booking sync.
               </p>
             </div>
 
@@ -224,7 +321,7 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setFlexibility('exact')}
-                    className={`py-2 px-2.5 rounded-xl border text-center transition font-medium ${
+                    className={`py-2 px-2.5 rounded-xl border text-center transition font-medium cursor-pointer ${
                       flexibility === 'exact'
                         ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -235,7 +332,7 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setFlexibility('plus_minus_1')}
-                    className={`py-2 px-2.5 rounded-xl border text-center transition font-medium ${
+                    className={`py-2 px-2.5 rounded-xl border text-center transition font-medium cursor-pointer ${
                       flexibility === 'plus_minus_1'
                         ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -246,7 +343,7 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setFlexibility('weekend')}
-                    className={`py-2 px-2.5 rounded-xl border text-center transition font-medium ${
+                    className={`py-2 px-2.5 rounded-xl border text-center transition font-medium cursor-pointer ${
                       flexibility === 'weekend'
                         ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -257,7 +354,7 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setFlexibility('full_week_discount')}
-                    className={`py-2 px-2.5 rounded-xl border text-center transition font-medium ${
+                    className={`py-2 px-2.5 rounded-xl border text-center transition font-medium cursor-pointer ${
                       flexibility === 'full_week_discount'
                         ? 'bg-emerald-800 text-white border-emerald-800 shadow-xs'
                         : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
@@ -287,7 +384,7 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setSelectedPackageId(null)}
-                    className="text-[11px] text-slate-500 hover:text-slate-800 underline"
+                    className="text-[11px] text-slate-500 hover:text-slate-800 underline cursor-pointer"
                   >
                     No Package (Room Only)
                   </button>
@@ -340,7 +437,7 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
                           <button
                             type="button"
                             onClick={() => setExpandedPackageId(isExpanded ? null : pkg.id)}
-                            className="text-[11px] text-sky-700 hover:text-sky-800 font-semibold flex items-center gap-0.5 justify-end mt-1"
+                            className="text-[11px] text-sky-700 hover:text-sky-800 font-semibold flex items-center gap-0.5 justify-end mt-1 cursor-pointer"
                           >
                             <span>{isExpanded ? 'Less' : 'Inclusions'}</span>
                             {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
@@ -348,7 +445,6 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
                         </div>
                       </div>
 
-                      {/* Expanded Inclusions List */}
                       {isExpanded && (
                         <div className="px-4 pb-3.5 pt-1 text-xs border-t border-slate-100/80 bg-white/70">
                           <p className="text-slate-600 text-[11px] mb-2 leading-relaxed">
@@ -434,7 +530,70 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
               </div>
             </div>
 
-            {/* SECTION 4: TRANSPARENT DIRECT PRICING LEDGER */}
+            {/* SECTION 4: GOOGLE CALENDAR BOOKING SYNC */}
+            <div className="p-4 bg-sky-50/70 border border-sky-200 rounded-2xl text-xs space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <Calendar className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold text-slate-900">Google Calendar Booking Sync</div>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      {isConnected
+                        ? `Connected as ${user?.email || 'Google account'}. Scheduled bookings will be sent directly to your calendar.`
+                        : 'Sign in with Google so this booking is sent automatically to your Google Calendar upon confirmation.'}
+                    </p>
+                  </div>
+                </div>
+
+                {!isConnected && (
+                  <div className="shrink-0">
+                    <GoogleSignInButton
+                      onClick={handleSignInAndAutoFill}
+                      disabled={isLoggingIn}
+                      label={isLoggingIn ? 'Connecting…' : 'Sign in with Google'}
+                      compact
+                    />
+                  </div>
+                )}
+              </div>
+
+              {isConnected && (
+                <div className="pt-2 border-t border-sky-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 font-semibold text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncToCalendar}
+                      onChange={(e) => setSyncToCalendar(e.target.checked)}
+                      className="w-4 h-4 rounded text-sky-600 focus:ring-sky-500 cursor-pointer"
+                    />
+                    <span>Send booking to Google Calendar on confirmation</span>
+                  </label>
+
+                  {calendars.length > 0 && syncToCalendar && (
+                    <select
+                      value={selectedCalendarId}
+                      onChange={(e) => setSelectedCalendarId(e.target.value)}
+                      className="px-2.5 py-1.5 bg-white border border-sky-200 rounded-lg text-[11px] font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    >
+                      {calendars.map((cal) => (
+                        <option key={cal.id} value={cal.id}>
+                          {cal.primary ? `${cal.summary} (Primary)` : cal.summary}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+
+              {authError && (
+                <div className="flex items-center gap-1.5 text-[11px] text-rose-700 font-medium">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
+            </div>
+
+            {/* SECTION 5: TRANSPARENT DIRECT PRICING LEDGER */}
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-xs space-y-2">
               <div className="flex justify-between text-slate-600">
                 <span>
@@ -483,15 +642,17 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
               </div>
 
               <div className="text-[11px] text-emerald-800 text-center font-medium bg-emerald-100/70 py-1.5 rounded-lg">
-                🎉 Total Estimated Savings vs Airbnb / VRBO: <strong>${savingsVsAirbnb}</strong>
+                Total Estimated Savings vs Airbnb / VRBO: <strong>${savingsVsAirbnb}</strong>
               </div>
             </div>
 
             <button
               type="submit"
-              className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-2xl transition shadow-sm"
+              className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-2xl transition shadow-sm cursor-pointer"
             >
-              Confirm Direct Reservation · ${totalPrice}
+              {isConnected && syncToCalendar
+                ? `Review & Send to Google Calendar · $${totalPrice}`
+                : `Confirm Direct Reservation · $${totalPrice}`}
             </button>
           </form>
         ) : (
@@ -499,7 +660,9 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
             <div className="w-16 h-16 bg-emerald-100 text-emerald-700 rounded-full flex items-center justify-center mx-auto mb-3">
               <Check className="w-8 h-8" />
             </div>
-            <h4 className="text-2xl font-bold text-slate-900 tracking-tight">Direct Reservation Confirmed!</h4>
+            <h4 className="text-2xl font-bold text-slate-900 tracking-tight">
+              Direct Reservation Confirmed!
+            </h4>
             <div className="text-xs font-mono font-bold text-sky-700 my-1">
               Reservation #{confirmedReservation.id}
             </div>
@@ -507,6 +670,68 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
             <p className="text-xs text-slate-600 mt-2 max-w-md mx-auto">
               Welcome to <strong>{confirmedReservation.propertyName}</strong>! A detailed confirmation and receipt have been stored in your <strong>My Reservations</strong> section.
             </p>
+
+            {/* Google Calendar Sync Status Card */}
+            <div className="my-4 p-4 rounded-2xl border max-w-md mx-auto text-left text-xs bg-slate-50 border-slate-200">
+              {confirmedReservation.googleCalendarEventId ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-bold text-emerald-800">
+                      <Calendar className="w-4 h-4 text-emerald-600" />
+                      <span>Scheduled on Google Calendar</span>
+                    </div>
+                    <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
+                      Synced
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600">
+                    Check-in ({confirmedReservation.checkIn}, 4:00 PM) through check-out ({confirmedReservation.checkOut}, 10:00 AM) with door code & property details added to <strong>{selectedCalendarSummary}</strong>.
+                  </p>
+                  {confirmedReservation.googleCalendarEventLink && (
+                    <a
+                      href={confirmedReservation.googleCalendarEventLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-900 underline"
+                    >
+                      <span>Open Event in Google Calendar</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-900">
+                    <Calendar className="w-4 h-4 text-sky-600" />
+                    <span>Send This Booking to Google Calendar</span>
+                  </div>
+                  <p className="text-[11px] text-slate-600">
+                    Add your Ocean City stay, check-in details, and smart lock code directly to your Google Calendar.
+                  </p>
+                  {calendarSyncError && (
+                    <p className="text-[11px] text-rose-600 font-medium">{calendarSyncError}</p>
+                  )}
+                  {isConnected ? (
+                    <button
+                      type="button"
+                      onClick={() => setPendingReservationForCalendar(confirmedReservation)}
+                      className="w-full py-2 px-3 bg-sky-600 hover:bg-sky-500 text-white font-semibold rounded-xl text-xs transition cursor-pointer"
+                    >
+                      Send Booking to {selectedCalendarSummary}
+                    </button>
+                  ) : (
+                    <div className="pt-0.5">
+                      <GoogleSignInButton
+                        onClick={handleSignInAndAutoFill}
+                        disabled={isLoggingIn}
+                        label={isLoggingIn ? 'Connecting…' : 'Sign in with Google'}
+                        compact
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
 
             {confirmedReservation.selectedPackage && (
               <div className="my-4 p-3 bg-sky-50 border border-sky-200 rounded-2xl text-xs text-sky-900 text-left max-w-md mx-auto">
@@ -535,13 +760,35 @@ export const DirectBookingModal: React.FC<DirectBookingModalProps> = ({
 
             <button
               onClick={onClose}
-              className="px-6 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-semibold hover:bg-slate-800 transition"
+              className="px-6 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-semibold hover:bg-slate-800 transition cursor-pointer"
             >
               View in My Reservations
             </button>
           </div>
         )}
       </div>
+
+      {/* Mandatory Explicit Confirmation Modal before creating Google Calendar event */}
+      <CalendarConfirmModal
+        isOpen={Boolean(pendingReservationForCalendar)}
+        mode="create"
+        title="Send Scheduled Booking to Google Calendar?"
+        description={`Confirm adding this booking event to "${selectedCalendarSummary}" in your Google Calendar.`}
+        details={
+          pendingReservationForCalendar
+            ? [
+                `Event: OC Stay: ${currentProperty.name} — ${pendingReservationForCalendar.guestName} (#${pendingReservationForCalendar.id})`,
+                `Schedule: ${pendingReservationForCalendar.checkIn} (4:00 PM) → ${pendingReservationForCalendar.checkOut} (10:00 AM) ET`,
+                `Location: ${currentProperty.location}`,
+                `Attendee: ${pendingReservationForCalendar.guestEmail}`,
+              ]
+            : []
+        }
+        confirmLabel="Confirm & Send to Calendar"
+        isSubmitting={isSyncingCalendar}
+        onConfirm={handleConfirmSendToCalendar}
+        onCancel={handleCancelCalendarConfirm}
+      />
     </div>
   );
 };

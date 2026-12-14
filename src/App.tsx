@@ -20,6 +20,8 @@ import { AiConciergeDrawer } from './components/AiConciergeDrawer';
 import { MyReservationsView } from './components/MyReservationsView';
 import { EventsView } from './components/EventsView';
 import { PersonalizedRecommendationsModal } from './components/PersonalizedRecommendationsModal';
+import { GoogleMapsProvider } from './components/GoogleMapsProvider';
+import { GoogleCalendarProvider, GoogleCalendarConnectBanner } from './components/GoogleCalendarProvider';
 import { 
   Utensils, Music, MapPin, Search, Printer, Calendar, Key, Wrench, 
   Sparkles, Star, Phone, MessageSquare, ChevronRight, SlidersHorizontal, 
@@ -89,6 +91,15 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [reservations]);
+
+  // Top-level Google Maps Platform quota warning state
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const handleQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+  }, []);
 
   // Guide Filtering States
   const [guideSection, setGuideSection] = useState<'all' | 'food' | 'entertainment'>('all');
@@ -239,8 +250,31 @@ export default function App() {
     setActiveTab('booking');
   };
 
+  const handleUpdateReservation = (updated: BookingReservation) => {
+    setReservations((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+  };
+
   return (
+    <GoogleMapsProvider>
+    <GoogleCalendarProvider>
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-24">
+      {mapsQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm print:hidden">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
       {/* 1. TOP NAVBAR CONTRACT WITH PERSISTENT NO-BOT ACCESS */}
       <Navbar
         activeTab={activeTab}
@@ -495,6 +529,7 @@ export default function App() {
                 <InteractiveMap
                   venues={filteredVenues}
                   properties={properties}
+                  activeProperty={selectedProperty}
                   selectedVenueId={selectedMapVenueId}
                   onSelectVenue={(venue) => setSelectedMapVenueId(venue.id)}
                   onRequestDirections={(venue) => setSelectedVenueForDirections(venue)}
@@ -652,6 +687,9 @@ export default function App() {
               </div>
             </div>
 
+            {/* Google Calendar Sync Strip on Direct Booking Home */}
+            <GoogleCalendarConnectBanner />
+
             {/* Showcase Available Packages */}
             <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-2xs">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
@@ -805,6 +843,7 @@ export default function App() {
             onOpenGuide={() => setActiveTab('guide')}
             onLookupReservation={handleLookupReservation}
             onClearGuestSession={handleClearGuestSession}
+            onReservationUpdated={handleUpdateReservation}
             hostPhone={HOST_PHONE}
           />
         )}
@@ -1012,6 +1051,7 @@ export default function App() {
       {/* Directions Prompt Modal */}
       <DirectionsModal
         venue={selectedVenueForDirections}
+        originProperty={selectedProperty}
         onClose={() => setSelectedVenueForDirections(null)}
       />
 
@@ -1028,6 +1068,7 @@ export default function App() {
             if (bookedProp) setSelectedProperty(bookedProp);
             setActiveTab('reservations');
           }}
+          onReservationUpdated={handleUpdateReservation}
         />
       )}
 
@@ -1079,5 +1120,7 @@ export default function App() {
         />
       )}
     </div>
+    </GoogleCalendarProvider>
+    </GoogleMapsProvider>
   );
 }

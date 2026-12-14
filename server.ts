@@ -1,4 +1,5 @@
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -40,6 +41,13 @@ const inMemoryTickets: Array<{
   status: string;
   createdAt: string;
 }> = [];
+
+// Public Google Maps browser key endpoint (supports runtime Cloud Run env injection)
+app.get('/api/maps/config', (_req: Request, res: Response) => {
+  res.json({
+    apiKey: process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '',
+  });
+});
 
 // Gemini Concierge Chat Endpoint
 app.post('/api/concierge/chat', async (req: Request, res: Response) => {
